@@ -23,12 +23,29 @@ const (
 )
 
 // DecompressLz4Ext decompresses a MessagePack-CSharp Lz4Block (ext 99) or Lz4BlockArray (ext 98)
-// envelope. If block is not an LZ4 extension (for example, an uncompressed MessagePack array),
-// it is returned unchanged.
+// envelope. Supports both:
+//   - Standard MessagePack-CSharp Lz4BlockArray: [ext(98, uncompressedSizes...), bin0, bin1, ...]
+//   - Legacy single-ext Lz4BlockArray:           ext(98, [uncompressedSizes...] + bin0 + ...)
+//   - Lz4Block:                                  ext(99, uncompressedLen + lz4Block)
+//
+// If block is not an LZ4 envelope, it is returned unchanged.
 func DecompressLz4Ext(block []byte) ([]byte, error) {
 	if len(block) == 0 {
 		return nil, io.ErrUnexpectedEOF
 	}
+
+	// Fast path: MessagePack-CSharp standard Lz4BlockArray is an array whose first element is ext 98.
+	if isArrayPrefix(block[0]) {
+		out, ok, err := tryDecompressStandardLz4BlockArray(block)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return out, nil
+		}
+		return block, nil
+	}
+
 	extType, payload, err := ParseMsgPackExt(block)
 	if err != nil {
 		// Uncompressed MessagePack payload.
@@ -39,10 +56,61 @@ func DecompressLz4Ext(block []byte) ([]byte, error) {
 	case ExtTypeLz4Block:
 		return decompressLz4Block(payload)
 	case ExtTypeLz4BlockArray:
-		return decompressLz4BlockArray(payload)
+		return decompressLegacyLz4BlockArray(payload)
 	default:
 		return block, nil
 	}
+}
+
+func isArrayPrefix(b byte) bool {
+	return (b&0xf0) == 0x90 || b == 0xdc || b == 0xdd
+}
+
+func tryDecompressStandardLz4BlockArray(block []byte) ([]byte, bool, error) {
+	dec := msgpack.NewDecoder(bytes.NewReader(block))
+	arrLen, err := dec.DecodeArrayLen()
+	if err != nil || arrLen < 2 {
+		return nil, false, nil
+	}
+	firstElem, err := dec.DecodeRaw()
+	if err != nil || len(firstElem) < 2 {
+		return nil, false, nil
+	}
+	extType, extPayload, err := ParseMsgPackExt(firstElem)
+	if err != nil || extType != ExtTypeLz4BlockArray {
+		return nil, false, nil
+	}
+
+	chunkCount := arrLen - 1
+	sizeDec := msgpack.NewDecoder(bytes.NewReader(extPayload))
+	sizes := make([]int, chunkCount)
+	total := 0
+	for i := 0; i < chunkCount; i++ {
+		sz, err := sizeDec.DecodeInt()
+		if err != nil {
+			return nil, true, fmt.Errorf("lz4 standard array size %d: %w", i, err)
+		}
+		if sz < 0 || total+sz > maxUncompressedSize {
+			return nil, true, fmt.Errorf("invalid lz4 standard array chunk size %d (total %d)", sz, total)
+		}
+		sizes[i] = sz
+		total += sz
+	}
+
+	out := make([]byte, 0, total)
+	for i, sz := range sizes {
+		bin, err := dec.DecodeBytes()
+		if err != nil {
+			return nil, true, fmt.Errorf("lz4 standard array chunk %d: %w", i, err)
+		}
+		chunk := make([]byte, sz)
+		n, err := lz4.UncompressBlock(bin, chunk)
+		if err != nil {
+			return nil, true, fmt.Errorf("lz4 standard array uncompress %d: %w", i, err)
+		}
+		out = append(out, chunk[:n]...)
+	}
+	return out, true, nil
 }
 
 func decompressLz4Block(payload []byte) ([]byte, error) {
@@ -70,7 +138,7 @@ func decompressLz4Block(payload []byte) ([]byte, error) {
 	return out[:n], nil
 }
 
-func decompressLz4BlockArray(payload []byte) ([]byte, error) {
+func decompressLegacyLz4BlockArray(payload []byte) ([]byte, error) {
 	dec := msgpack.NewDecoder(bytes.NewReader(payload))
 	count, err := dec.DecodeArrayLen()
 	if err != nil {
@@ -141,8 +209,9 @@ func CompressLz4Block(raw []byte) ([]byte, error) {
 	return EncodeMsgPackExt(ExtTypeLz4Block, payload.Bytes())
 }
 
-// CompressLz4BlockArray compresses raw MessagePack bytes into a MessagePack-CSharp
-// Lz4BlockArray (ext 98) envelope.
+// CompressLz4BlockArray compresses raw MessagePack bytes into the standard
+// MessagePack-CSharp Lz4BlockArray format:
+//   [ ext(98, msgpack-int-sequence-of-uncompressed-sizes), bin_chunk_0, ..., bin_chunk_{N-1} ]
 func CompressLz4BlockArray(raw []byte) ([]byte, error) {
 	if len(raw) == 0 {
 		return raw, nil
@@ -171,26 +240,33 @@ func CompressLz4BlockArray(raw []byte) ([]byte, error) {
 		chunks = append(chunks, dst[:n])
 	}
 
-	var payload bytes.Buffer
-	enc := msgpack.NewEncoder(&payload)
-	if err := enc.EncodeArrayLen(len(sizes)); err != nil {
+	var sizeBuf bytes.Buffer
+	sizeEnc := msgpack.NewEncoder(&sizeBuf)
+	for _, sz := range sizes {
+		if err := sizeEnc.EncodeInt(int64(sz)); err != nil {
+			return nil, err
+		}
+	}
+	extHeader, err := EncodeMsgPackExt(ExtTypeLz4BlockArray, sizeBuf.Bytes())
+	if err != nil {
 		return nil, err
 	}
-	for _, sz := range sizes {
-		if err := enc.EncodeInt(int64(sz)); err != nil {
-			return nil, err
-		}
-	}
-	for _, chunk := range chunks {
-		if err := enc.EncodeBytes(chunk); err != nil {
-			return nil, err
-		}
-	}
 
-	return EncodeMsgPackExt(ExtTypeLz4BlockArray, payload.Bytes())
+	var out bytes.Buffer
+	outEnc := msgpack.NewEncoder(&out)
+	if err := outEnc.EncodeArrayLen(1 + len(chunks)); err != nil {
+		return nil, err
+	}
+	out.Write(extHeader)
+	for _, chunk := range chunks {
+		if err := outEnc.EncodeBytes(chunk); err != nil {
+			return nil, err
+		}
+	}
+	return out.Bytes(), nil
 }
 
-// ParseMsgPackExt parses a MessagePack ext8/ext16/ext32 header and returns its type and payload.
+// ParseMsgPackExt parses a MessagePack fixext/ext8/ext16/ext32 header and returns its type and payload.
 func ParseMsgPackExt(data []byte) (int8, []byte, error) {
 	if len(data) < 2 {
 		return 0, nil, fmt.Errorf("too short for ext")
@@ -198,24 +274,31 @@ func ParseMsgPackExt(data []byte) (int8, []byte, error) {
 	var length int
 	var hdr int
 	switch data[0] {
+	case 0xd4:
+		length, hdr = 1, 1
+	case 0xd5:
+		length, hdr = 2, 1
+	case 0xd6:
+		length, hdr = 4, 1
+	case 0xd7:
+		length, hdr = 8, 1
+	case 0xd8:
+		length, hdr = 16, 1
 	case 0xc7: // ext 8
 		if len(data) < 3 {
 			return 0, nil, io.ErrUnexpectedEOF
 		}
-		length = int(data[1])
-		hdr = 2
+		length, hdr = int(data[1]), 2
 	case 0xc8: // ext 16
 		if len(data) < 4 {
 			return 0, nil, io.ErrUnexpectedEOF
 		}
-		length = int(binary.BigEndian.Uint16(data[1:3]))
-		hdr = 3
+		length, hdr = int(binary.BigEndian.Uint16(data[1:3])), 3
 	case 0xc9: // ext 32
 		if len(data) < 6 {
 			return 0, nil, io.ErrUnexpectedEOF
 		}
-		length = int(binary.BigEndian.Uint32(data[1:5]))
-		hdr = 5
+		length, hdr = int(binary.BigEndian.Uint32(data[1:5])), 5
 	default:
 		return 0, nil, fmt.Errorf("not an ext format: 0x%x", data[0])
 	}
